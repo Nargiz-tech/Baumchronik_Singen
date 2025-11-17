@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
+    <title>Baumchronik Singen</title>
+
+    <style>
+      html, body { height: 100%; margin: 0; }
+      #titleDiv { font-weight: 400; font-size: 1.2rem; padding: 10px; background: var(--calcite-color-foreground-1); }
+      #footer { display:flex; flex-direction:row; --calcite-color-brand:#9e9e9e; --calcite-color-brand-hover:#ededed; }
+      #years-block, #play-block { flex:1; flex-grow:1; }
+      #slider-block { flex:5; flex-grow:10; }
+      #sliderValue { display:flex; justify-content:center; flex-direction:column; text-align:center; font-size:300%; }
+      #sliderInnerContainer { justify-content:center; padding:0 20px; margin-top:20px; width:100%; }
+      #playButton { margin-top:20px; padding-left:10px; width:110px; }
+      .tooltip { display:inline-flex; position:absolute; pointer-events:none; transform:translate3d(0,0,0); transition:opacity 120ms ease; opacity:0; z-index:1000; }
+      .tooltip > div { margin:0 auto; padding:12px; border-radius:4px; box-shadow:0 0 8px rgba(0,0,0,0.6); background-color:var(--calcite-color-foreground-1); color:var(--calcite-color-foreground-3); }
+      /* ensure arcgis-map takes full height minus footer if you want; default is full-screen. */
+    </style>
+
+    <!-- Calcite components -->
+    <script type="module" src="https://js.arcgis.com/calcite-components/3.3.3/calcite.esm.js"></script>
+
+    <!-- ArcGIS Maps SDK -->
+    <script src="https://js.arcgis.com/4.34/"></script>
+
+    <!-- Map components (web components) -->
+    <script type="module" src="https://js.arcgis.com/4.34/map-components/"></script>
+  </head>
+
+  <body class="calcite-mode-dark">
+    <calcite-shell id="appShell">
+      <arcgis-map id="mapComp" center="8.862,47.770" zoom="13" resize-align="top-left">
+        <div slot="top-left" id="titleDiv">Baumchronik Singen</div>
+        <arcgis-home slot="top-left"></arcgis-home>
+        <arcgis-fullscreen slot="top-right"></arcgis-fullscreen>
+        <arcgis-expand slot="bottom-left" expand-icon="list-bullet">
+          <arcgis-legend legend-style="classic"></arcgis-legend>
+        </arcgis-expand>
+      </arcgis-map>
+
+      <div id="footer" slot="footer">
+        <calcite-block id="years-block" expanded label="current year">
+          <span id="sliderValue">2000</span>
+        </calcite-block>
+
+        <calcite-block id="slider-block" label="slider block" expanded>
+          <div id="sliderInnerContainer">
+            <calcite-slider
+              id="yearsSlider"
+              value="1952"
+              label-ticks
+              ticks="74"
+              max-label="2026"
+              max="2026"
+              min-label="1952"
+              min="1952"></calcite-slider>
+          </div>
+        </calcite-block>
+
+        <calcite-block label="play button block" id="play-block" expanded>
+          <calcite-button id="playButton" appearance="transparent" icon-start="play">Play</calcite-button>
+        </calcite-block>
+      </div>
+    </calcite-shell>
+
+    <script type="module">
+      // ----------------------------- CONFIG -----------------------------
+      // Replace only if your layer endpoint is different; must include the layer index (e.g. /FeatureServer/0).
+      const FEATURE_LAYER_URL = "https://services8.arcgis.com/wjDubRPCLWC4ly1N/arcgis/rest/services/Baume_db/FeatureServer/0";
+      const FIELD_NAME = "pflanzjahr"; // exact field name as in your service (you said pflanzjahr)
+      // ------------------------------------------------------------------
+
+      // import required ArcGIS classes via the map-components loader helper ($arcgis)
+      const [Map, FeatureLayer, promiseUtils] = await $arcgis.import([
+        "@arcgis/core/Map.js",
+        "@arcgis/core/layers/FeatureLayer.js",
+        "@arcgis/core/core/promiseUtils.js",
+      ]);
+
+      // DOM elements
+      const sliderValue = document.getElementById("sliderValue");
+      const playButton = document.getElementById("playButton");
+      const slider = document.getElementById("yearsSlider");
+      const viewElement = document.querySelector("arcgis-map");
+
+      let animation = null;
+
+      // Create the FeatureLayer
+      // - outFields '*' to enable popup attributes
+      // - popupTemplate uses an Arcade expression to show the YEAR formatted text
+      const layer = new FeatureLayer({
+        url: FEATURE_LAYER_URL,
+        outFields: ["*"],
+        // do not filter here — renderer will handle visualization
+        definitionExpression: "",
+        title: "Planted Trees",
+        effect: "bloom(2.0 0 0.4)",
+        popupTemplate: {
+          // Use Arcade expression to extract year from date field for popup
+          expressionInfos: [
+            {
+              name: "plantYear",
+              title: "Planting Year",
+              // Arcade: if date exists, return Year(...) as string, else 'unknown'
+              expression: `IIF(IsEmpty($feature.${FIELD_NAME}), "unbekannt", Text(Year($feature.${FIELD_NAME})))`
+            }
+          ],
+          // You can include the expression value in template
+          content: [
+            {
+              type: "text",
+              text: "<b>Planted year:</b> {expression/plantYear}<br><b>ObjectID:</b> {OBJECTID}"
+            }
+          ]
+        }
+      });
+
+      // Add a map containing the layer to the web-component map
+      viewElement.map = new Map({
+        basemap: {
+          portalItem: { id: "4f2e99ba65e34bb8af49733d9778fb8e" } // vector basemap portal item (same as earlier)
+        },
+        layers: [layer]
+      });
+
+      // optional constraints
+      viewElement.constraints = { snapToZoom: false };
+
+      // Wire fullscreen button to the shell element
+      const fullscreenElement = document.querySelector("arcgis-fullscreen");
+      fullscreenElement.element = document.getElementById("appShell");
+
+      // Setup slider events
+      slider.addEventListener("calciteSliderInput", (e) => {
+        stopAnimation();
+        setYear(e.target.value);
+      });
+
+      // Play/pause
+      playButton.addEventListener("click", () => {
+        playButton.iconStart === "pause" ? stopAnimation() : startAnimation();
+      });
+
+      // When the layerView is available, setup hover tooltip (we need layerView for highlight)
+      viewElement.whenLayerView(layer).then(setupHoverTooltip);
+
+      // Initialize with slider value
+      await customElements.whenDefined("calcite-slider");
+
+let initialYear = Number(slider.value);
+
+// Fallback if slider has no initial value:
+if (isNaN(initialYear)) {
+  initialYear = 1952;   // or any year you choose
+  slider.value = initialYear;
+}
+
+setYear(initialYear);
+
+
+
+      // ---------------------------- RENDERER ----------------------------
+      // createRenderer(year) builds a renderer that compares the YEAR extracted via Arcade Year($feature.FIELD)
+      // The critical piece: use valueExpression: "Year($feature.pflanzjahr)" (Arcade) so stops compare integer years.
+      function createRenderer(year) {
+        // compute color stops relative to the requested year (you can tweak ranges/colors)
+        const stopsColor = [
+          { value: year, color: "#0ff", label: `in ${year}` },
+          { value: year - 10, color: "#f0f", label: `~${year - 10}` },
+          { value: year - 50, color: "#404", label: `before ${year - 50}` }
+        ];
+
+        const stopsOpacity = [
+          { value: year, opacity: 1 },
+          { value: year + 1, opacity: 0 } // fades out after the year
+        ];
+
+        return {
+          type: "simple",
+          symbol: {
+            type: "simple-marker",
+            style: "circle",
+            outline: null,
+            color: "rgb(0,0,0)",
+            size: 8
+          },
+          visualVariables: [
+            {
+              // color based on YEAR extracted from the date field via Arcade
+              type: "color",
+              valueExpression: `Year($feature.${FIELD_NAME})`,
+              stops: stopsColor,
+              legendOptions: { title: "Planted" }
+            },
+            {
+              // opacity also driven by the extracted YEAR
+              type: "opacity",
+              valueExpression: `Year($feature.${FIELD_NAME})`,
+              stops: stopsOpacity,
+              legendOptions: { showLegend: false }
+            },
+            {
+              // optional size visual variable so more recent trees can appear larger
+              type: "size",
+              valueExpression: `Year($feature.${FIELD_NAME})`,
+              stops: [
+                { value: year - 50, size: 4 },
+                { value: year, size: 14 }
+              ],
+              legendOptions: { showLegend: false }
+            }
+          ]
+        };
+      }
+
+      // setYear updates the renderer on the layer so map visuals react to slider value
+      function setYear(value) {
+        const year = Math.floor(Number(value));
+        sliderValue.textContent = year;
+        slider.value = year;
+
+        // assign renderer built for this year
+        layer.renderer = createRenderer(year);
+      }
+
+      // --------------------------- ANIMATION ---------------------------
+      function startAnimation() {
+        stopAnimation();
+        animation = animate(Number(slider.value));
+        playButton.iconStart = "pause";
+        playButton.textContent = "Pause";
+      }
+
+      function stopAnimation() {
+        if (animation) {
+          animation.remove();
+          animation = null;
+        }
+        playButton.iconStart = "play";
+        playButton.textContent = "Play";
+      }
+
+      function animate(startValue) {
+        let animating = true;
+        let value = startValue;
+        const minYear = Number(slider.min);
+        const maxYear = Number(slider.max);
+
+        const update = () => {
+          if (!animating) return;
+          value += 0.3;
+          if (value > maxYear) value = minYear;
+          setYear(value);
+          requestAnimationFrame(update);
+        };
+
+        requestAnimationFrame(update);
+
+        return {
+          remove: () => { animating = false; }
+        };
+      }
+
+      // -------------------------- HOVER TOOLTIP -------------------------
+      // The popupTemplate uses Arcade and works for the FeatureLayer popups.
+      // For the hover tooltip we get the raw attribute; date attributes come as epoch millis
+      // so we convert to a JS date to get the year.
+      function setupHoverTooltip(layerView) {
+        let highlight;
+        const tooltip = createTooltip();
+
+        // debounce hitTest for performance (use promiseUtils.debounce)
+        const hitTest = promiseUtils.debounce((event) => {
+          return viewElement.hitTest(event).then((hit) => {
+            const result = hit.results.find((r) => r.graphic && r.graphic.layer === layer);
+            return result ? { graphic: result.graphic, screenPoint: hit.screenPoint } : null;
+          });
+        });
+
+        viewElement.addEventListener("arcgisViewPointerMove", async (event) => {
+          try {
+            const hit = await hitTest(event.detail);
+
+            if (highlight) {
+              highlight.remove();
+              highlight = null;
+            }
+
+            if (hit) {
+              highlight = layerView.highlight(hit.graphic);
+
+              // raw attribute value for date field will be a number (ms since epoch) or a Date string depending on service
+              const rawVal = hit.graphic.getAttribute(FIELD_NAME);
+
+              // convert to human year:
+              let yearText = "unbekannt";
+              if (rawVal == null) {
+                yearText = "unbekannt";
+              } else {
+                // If the attribute is a number (ms since epoch)
+                if (typeof rawVal === "number") {
+                  const dt = new Date(rawVal);
+                  if (!isNaN(dt.getFullYear())) yearText = dt.getFullYear();
+                } else {
+                  // if it's a string (like '1988-01-01T00:00:00Z' or '01.01.88')
+                  const parsed = new Date(rawVal);
+                  if (!isNaN(parsed.getFullYear())) yearText = parsed.getFullYear();
+                  else {
+                    // fallback: try parse year with regex (last 4 digits)
+                    const m = String(rawVal).match(/(19|20)\d{2}/);
+                    if (m) yearText = m[0];
+                  }
+                }
+              }
+
+              tooltip.show(hit.screenPoint, `Planted in ${yearText}`);
+            } else {
+              tooltip.hide();
+            }
+          } catch (error) {
+            if (error.name !== "AbortError") console.error("hitTest error:", error);
+            // ignore AbortError which occurs when previous hitTest is canceled
+          }
+        });
+      }
+
+      // --------------------------- TOOLTIP DOM --------------------------
+      function createTooltip() {
+        const tooltip = document.createElement("div");
+        tooltip.className = "tooltip";
+        tooltip.setAttribute("role", "tooltip");
+        const text = document.createElement("div");
+        tooltip.appendChild(text);
+        // append to the web-component map element so the coordinates align
+        viewElement.appendChild(tooltip);
+
+        let x = 0, y = 0, targetX = 0, targetY = 0, visible = false;
+
+        function move() {
+          x += (targetX - x) * 0.1;
+          y += (targetY - y) * 0.1;
+          if (Math.abs(targetX - x) < 1 && Math.abs(targetY - y) < 1) {
+            x = targetX; y = targetY;
+          } else {
+            requestAnimationFrame(move);
+          }
+          tooltip.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+        }
+
+        return {
+          show: (pt, str) => {
+            if (!visible) [x, y] = [pt.x, pt.y];
+            [targetX, targetY] = [pt.x, pt.y];
+            tooltip.style.opacity = 1;
+            text.textContent = str;
+            visible = true;
+            move();
+          },
+          hide: () => {
+            tooltip.style.opacity = 0;
+            visible = false;
+          }
+        };
+      }
+
+      // --------------------------- DEBUG HELP ---------------------------
+      // If you still see numbers in popups or wrong behavior:
+      // 1) Open DevTools Console and look for any errors.
+      // 2) Inspect the layer REST endpoint to confirm FIELD_NAME and its type (Date).
+      // 3) Try manually querying one feature via the REST endpoint (find its attribute value).
+      // 4) If date values are strings in a unique format, the tooltip parse fallback will try to extract a 4-digit year.
+
+      // -----------------------------------------------------------------
+    </script>
+  </body>
+</html>
